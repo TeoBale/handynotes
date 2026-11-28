@@ -5,7 +5,7 @@ use gpui_kit::component::input::{InputEdit, Rope, RopeExt};
 use crate::note_edit::TextEdit;
 use crate::note_math::{ResultSpan, has_math_block, math_results};
 
-const MAX_CORRECTIONS: usize = 1000;
+const MAX_HISTORY: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryDirection {
@@ -23,12 +23,14 @@ pub(crate) struct MathEditing {
     text: Rope,
     spans: Vec<ResultSpan>,
     corrections: VecDeque<Correction>,
+    history_markers: VecDeque<(Rope, Vec<usize>)>,
+    pending_submission: Option<(Rope, usize)>,
     replaying: bool,
 }
 
 impl MathEditing {
     pub(crate) fn new(text: Rope) -> Self {
-        let spans = math_results(&text, &[])
+        let spans = math_results(&text, &[], None)
             .into_iter()
             .map(|(span, _)| span)
             .collect();
@@ -36,17 +38,32 @@ impl MathEditing {
             text,
             spans,
             corrections: VecDeque::new(),
+            history_markers: VecDeque::new(),
+            pending_submission: None,
             replaying: false,
         }
     }
 
     pub(crate) fn blocks_typing(&self, selection: &Range<usize>, delimiter: bool) -> bool {
         self.spans.iter().any(|span| {
-            (selection.start > span.equals
-                || (!selection.is_empty() && selection.start == span.equals)
-                || (delimiter && selection.start >= span.range.start))
+            !span.contains_comment_edit(selection)
+                && (selection.start > span.equals
+                    || (!selection.is_empty() && selection.start == span.equals)
+                    || (delimiter && selection.start >= span.range.start))
                 && selection.end <= span.line_end
         })
+    }
+
+    pub(crate) fn tracked_markers(&self) -> Vec<usize> {
+        self.spans.iter().map(|span| span.equals).collect()
+    }
+
+    pub(crate) fn register_submission(&mut self, edit: &TextEdit) {
+        if let Some(separator) = edit.replacement.find('=') {
+            let mut expected = self.text.clone();
+            expected.replace(edit.range.clone(), &edit.replacement);
+            self.pending_submission = Some((expected, edit.range.start + separator));
+        }
     }
 
     pub(crate) fn is_replaying(&self) -> bool {
@@ -67,7 +84,7 @@ impl MathEditing {
     }
 
     pub(crate) fn begin_replay(&mut self) -> bool {
-        if self.replaying || self.corrections.is_empty() {
+        if self.replaying || (self.spans.is_empty() && self.history_markers.is_empty()) {
             return false;
         }
         self.replaying = true;
@@ -97,10 +114,16 @@ impl MathEditing {
 
     pub(crate) fn finish_replay(&mut self, text: Rope) {
         self.replaying = false;
-        self.spans = math_results(&text, &[])
-            .into_iter()
-            .map(|(span, _)| span)
-            .collect();
+        let results = match self
+            .history_markers
+            .iter()
+            .rev()
+            .find(|(snapshot, _)| *snapshot == text)
+        {
+            Some((_, markers)) => math_results(&text, markers, Some(&[])),
+            None => math_results(&text, &[], None),
+        };
+        self.spans = results.into_iter().map(|(span, _)| span).collect();
         self.text = text;
     }
 
@@ -117,6 +140,11 @@ impl MathEditing {
             return None;
         }
 
+        let submission = self
+            .pending_submission
+            .take()
+            .filter(|(expected, _)| expected == raw)
+            .map(|(_, marker)| marker);
         let incoming = raw.to_string();
         if self.spans.is_empty() && !has_math_block(&incoming) {
             self.text = raw.clone();
@@ -147,13 +175,19 @@ impl MathEditing {
             changes.push((range, replacement.to_owned()));
         }
 
-        let (mut accepted, markers) = apply_user_changes(&before, changes, &self.spans);
+        let (mut accepted, mut markers, inserted) =
+            apply_user_changes(&before, changes, &self.spans);
+        if let Some(marker) = submission
+            && accepted == incoming
+        {
+            markers.push(marker);
+        }
         let mut selection_after = selection.clone();
         if let Some((range, replacement)) = changed_text(&incoming, &accepted) {
             move_selection(&mut selection_after, &range, replacement.len());
         }
 
-        let results = math_results(&Rope::from(accepted.as_str()), &markers);
+        let results = math_results(&Rope::from(accepted.as_str()), &markers, Some(&inserted));
         let mut shift = 0;
         self.spans = results
             .iter()
@@ -171,6 +205,9 @@ impl MathEditing {
                     range: start..start + width,
                     equals,
                     line_end: span.line_end.saturating_add_signed(shift),
+                    comment_body: span
+                        .comment_body
+                        .map(|start| start.saturating_add_signed(shift)),
                 }
             })
             .collect();
@@ -192,7 +229,7 @@ impl MathEditing {
         let mut final_text = raw.clone();
         if let Some((range, replacement)) = &change {
             final_text.replace(range.clone(), replacement);
-            if self.corrections.len() == MAX_CORRECTIONS {
+            if self.corrections.len() == MAX_HISTORY {
                 self.corrections.pop_front();
             }
             self.corrections.push_back(Correction {
@@ -202,6 +239,11 @@ impl MathEditing {
             });
         }
         self.text = final_text;
+        if self.history_markers.len() == MAX_HISTORY {
+            self.history_markers.pop_front();
+        }
+        self.history_markers
+            .push_back((self.text.clone(), self.tracked_markers()));
         change.map(|(range, replacement)| TextEdit {
             range,
             replacement: replacement.to_owned(),
@@ -214,9 +256,10 @@ fn apply_user_changes(
     before: &str,
     changes: Vec<(Range<usize>, String)>,
     spans: &[ResultSpan],
-) -> (String, Vec<usize>) {
+) -> (String, Vec<usize>, Vec<usize>) {
     let mut accepted = before.to_owned();
     let mut markers: Vec<_> = spans.iter().map(|span| span.equals).collect();
+    let mut inserted = Vec::new();
     let mut applied_start = before.len();
     for (range, text) in changes {
         let Some((mut range, text)) = protect(before, range, &text, spans) else {
@@ -238,10 +281,17 @@ fn apply_user_changes(
             }
             true
         });
+        for marker in &mut inserted {
+            *marker = *marker - range.len() + text.len();
+        }
+        inserted.extend(
+            text.match_indices('=')
+                .map(|(offset, _)| range.start + offset),
+        );
         applied_start = range.start;
         accepted.replace_range(range, text);
     }
-    (accepted, markers)
+    (accepted, markers, inserted)
 }
 
 fn protect<'a>(
@@ -255,6 +305,9 @@ fn protect<'a>(
         if span.range.start > range.end {
             break;
         }
+        if span.contains_comment_edit(&range) {
+            continue;
+        }
         if range.is_empty() && range.start >= span.range.start && text.starts_with(['\r', '\n']) {
             return Some((span.line_end..span.line_end, text));
         }
@@ -266,6 +319,16 @@ fn protect<'a>(
             && range.end <= span.line_end
             && !text.is_empty()
         {
+            return None;
+        }
+        if range.start >= span.range.end
+            && span.comment_body.is_some_and(|body| {
+                let removes_comment =
+                    text.is_empty() && range.start <= body - 2 && range.end == span.line_end;
+                range.start < body && range.end <= span.line_end && !removes_comment
+            })
+        {
+            // Preserve the separator and slashes that keep the comment outside the result.
             return None;
         }
         if range.start < span.range.end && range.end > span.equals {
@@ -434,21 +497,174 @@ mod tests {
     }
 
     #[test]
-    fn rejects_typing_over_a_result_and_pasting_after_it() {
+    fn protects_the_result_and_comment_delimiter_but_allows_comment_edits() {
         let source = "math:\n5 + 3 = 8  // legacy comment\nplain text";
-        let mut math = MathEditing::new(Rope::from(source));
         let result = source.find('8').unwrap();
+        let comment = source.find(" legacy").unwrap();
         let end = source.find("\nplain").unwrap();
+        let mut math = MathEditing::new(Rope::from(source));
         assert!(math.blocks_typing(&(result..result), false));
-        assert!(math.blocks_typing(&(end..end), false));
-        let (text, _) = input(&mut math, result..result + 1, "9");
-        assert_eq!(text.to_string(), source);
-        let (text, _) = input(&mut math, end..end, " appended\nsecond line");
-        assert_eq!(text.to_string(), source);
-        let (text, _) = input(&mut math, end..end + 1, "");
-        assert_eq!(text.to_string(), source);
-        let (text, _) = input(&mut math, result..result, "\n");
+        assert!(math.blocks_typing(&(result + 1..result + 1), false));
+        assert!(!math.blocks_typing(&(end..end), false));
+        assert!(!math.blocks_typing(&(comment..end), true));
+        for (range, replacement) in [
+            (result..result + 1, "9"),
+            (result + 1..result + 1, "9"),
+            (comment - 1..comment, ""),
+            (result + 1..comment - 2, ""),
+            (end..end + 1, ""),
+        ] {
+            let (text, _) = input(&mut math, range, replacement);
+            assert_eq!(text.to_string(), source);
+        }
+        let (text, selection) = input(&mut math, result..result, "\n");
         assert_eq!(text.to_string(), source.replace("\nplain", "\n\nplain"));
+        assert_eq!(selection, end + 1..end + 1);
+
+        let mut math = MathEditing::new(Rope::from(source));
+        let (text, _) = input(&mut math, comment..end, " updated café");
+        assert_eq!(
+            text.to_string(),
+            source.replace(" legacy comment", " updated café")
+        );
+        let end = text.to_string().find("\nplain").unwrap();
+        let (text, _) = input(&mut math, end..end, "!");
+        assert_eq!(
+            text.to_string(),
+            source.replace(" legacy comment", " updated café!")
+        );
+        let (text, _) = input(&mut math, comment..end + 1, "");
+        assert_eq!(text.to_string(), source.replace(" legacy comment", ""));
+        {
+            let mut results = math.result_ranges();
+            assert_eq!(results.next(), Some(result..result + 1));
+            assert_eq!(results.next(), None);
+        }
+        let (text, _) = input(&mut math, result..result + 1, "");
+        assert_eq!(text.to_string(), "math:\n5 + 3  //\nplain text");
+    }
+
+    #[test]
+    fn allows_removing_the_whole_comment_or_terminator() {
+        let source = "math:\n5 + 3 = 8  // old comment";
+        let range = source.find("//").unwrap()..source.len();
+        let mut math = MathEditing::new(Rope::from(source));
+        let (text, _) = input(&mut math, range, "");
+        assert_eq!(text.to_string(), "math:\n5 + 3 = 8  ");
+        assert_eq!(math.result_ranges().count(), 1);
+
+        let source = "math:\n5 + 3 = 8;";
+        let mut math = MathEditing::new(Rope::from(source));
+        let (text, _) = input(&mut math, source.len() - 1..source.len(), "");
+        assert_eq!(text.to_string(), "math:\n5 + 3 = 8");
+        assert_eq!(math.result_ranges().count(), 1);
+    }
+
+    #[test]
+    fn unrelated_recalculation_leaves_saved_unsubmitted_rows_untracked() {
+        let source = "math:\nx: 2 = 2\nx + 3 = 6\n2026 =";
+        let mut math = MathEditing::new(Rope::from(source));
+        let offset = source.find("2 =").unwrap();
+        let (text, _) = input(&mut math, offset..offset + 1, "3");
+        assert_eq!(text.to_string(), "math:\nx: 3 = 3\nx + 3 = 6\n2026 =");
+        assert_eq!(math.result_ranges().count(), 1);
+        let (text, _) = input(&mut math, offset..offset + 1, "4");
+        assert_eq!(text.to_string(), "math:\nx: 4 = 4\nx + 3 = 6\n2026 =");
+        assert_eq!(math.result_ranges().count(), 1);
+    }
+
+    #[test]
+    fn keeps_mismatched_answers_editable_when_opened_or_pasted() {
+        let source = "math:\n2026 = project kickoff\n2026 = n/a\n;\nAgenda";
+        for paste in [false, true] {
+            let mut math = MathEditing::new(if paste {
+                Rope::default()
+            } else {
+                Rope::from(source)
+            });
+            if paste {
+                input(&mut math, 0..0, source);
+            }
+            assert!(math.result_ranges().next().is_none());
+            let (text, _) = input(&mut math, source.len()..source.len(), "!");
+            assert_eq!(text.to_string(), format!("{source}!"));
+            let prose = source.find("project").unwrap();
+            assert!(!math.blocks_typing(&(prose..prose), false));
+            let (text, _) = input(&mut math, prose..prose, "our ");
+            assert_eq!(
+                text.to_string(),
+                format!("{}!", source.replace("project", "our project"))
+            );
+        }
+    }
+
+    #[test]
+    fn explicitly_submitting_a_mismatched_answer_activates_dependent_updates() {
+        use crate::note_math::{MathTrigger, math_edit};
+
+        let source = "math:\nx: 5 * 2 = estimate // draft\nx + 3";
+        let mut math = MathEditing::new(Rope::from(source));
+        let equals = source.find('=').unwrap();
+        let edit = math_edit(
+            &math.text,
+            equals..equals,
+            MathTrigger::Equals,
+            &math.tracked_markers(),
+        )
+        .unwrap();
+        math.register_submission(&edit);
+        let (text, _) = input(&mut math, edit.range, &edit.replacement);
+        assert_eq!(text.to_string(), "math:\nx: 5 * 2 = 10 // draft\nx + 3");
+        let end = text.len();
+        let edit = math_edit(
+            &text,
+            end..end,
+            MathTrigger::Equals,
+            &math.tracked_markers(),
+        )
+        .unwrap();
+        math.register_submission(&edit);
+        let (text, _) = input(&mut math, edit.range, &edit.replacement);
+        assert_eq!(
+            text.to_string(),
+            "math:\nx: 5 * 2 = 10 // draft\nx + 3 = 13"
+        );
+
+        let offset = source.find('5').unwrap();
+        let (text, _) = input(&mut math, offset..offset + 1, "8");
+        assert_eq!(
+            text.to_string(),
+            "math:\nx: 8 * 2 = 16 // draft\nx + 3 = 19"
+        );
+    }
+
+    #[test]
+    fn restores_tracking_for_an_invalid_expression_through_undo_and_redo() {
+        use crate::note_math::{MathTrigger, math_edit};
+
+        let starting = Rope::from("math:\npi");
+        let mut math = MathEditing::new(starting.clone());
+        let end = starting.len();
+        let edit = math_edit(&starting, end..end, MathTrigger::Equals, &[]).unwrap();
+        math.register_submission(&edit);
+        let (valid, _) = input(&mut math, edit.range, &edit.replacement);
+        let expression = "math:\n".len()..end;
+        let (invalid, _) = input(&mut math, expression.clone(), "bogus");
+        assert_eq!(invalid.to_string(), "math:\nbogus = n/a");
+
+        assert!(math.begin_replay());
+        math.finish_replay(valid.clone());
+        assert_eq!(math.result_ranges().count(), 1);
+        assert!(math.begin_replay());
+        math.finish_replay(invalid);
+        assert_eq!(math.result_ranges().count(), 1);
+
+        let (text, _) = input(
+            &mut math,
+            expression.start..expression.start + "bogus".len(),
+            "pi",
+        );
+        assert_eq!(text, valid);
     }
 
     #[test]

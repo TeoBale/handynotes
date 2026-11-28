@@ -25,6 +25,7 @@ pub(crate) fn math_edit(
     text: &Rope,
     selection: Range<usize>,
     trigger: MathTrigger,
+    tracked_markers: &[usize],
 ) -> Option<TextEdit> {
     let row = text.offset_to_point(selection.start).row;
     let line_start = text.line_start_offset(row);
@@ -74,33 +75,22 @@ pub(crate) fn math_edit(
     if fenced.contains(line_start) {
         return None;
     }
-    let block_start = block_start(&preceding, &fenced)?;
-    let mut calculator = calculator_context();
+    let block_start = active_block_start(&preceding, &fenced)?;
     let deadline = Deadline(Instant::now() + MAX_EVALUATION_TIME);
-
-    let lines = preceding[block_start..].split_inclusive('\n');
-    let lines = lines.scan(block_start, |offset, line| {
-        let start = *offset;
-        *offset += line.len();
-        Some((start, line))
-    });
-    for (offset, line) in lines {
-        if deadline.should_interrupt() {
-            return None;
-        }
-        if fenced.contains(offset) {
-            continue;
-        }
-        if let Some((input, _)) = before_comment(line).split_once('=')
-            && let Some(binding) = Statement::parse(input)
-            && binding.name.is_some()
-        {
-            binding.evaluate(&mut calculator, &deadline);
-        }
+    let (_, mut calculator) = scan_results(
+        &preceding[block_start..],
+        block_start,
+        &fenced,
+        tracked_markers,
+        Some(&[]),
+        Some(&deadline),
+    );
+    let calculator = calculator.as_mut()?;
+    if deadline.should_interrupt() {
+        return None;
     }
-
-    let answer = match statement.evaluate(&mut calculator, &deadline) {
-        Some(result) => display_result(result, statement.expression, &mut calculator, &deadline),
+    let answer = match evaluate_statement(&statement, calculator, &deadline) {
+        Some(answer) => answer,
         None if statement.looks_like_calculation() => UNAVAILABLE_RESULT.to_owned(),
         None => return None,
     };
@@ -118,19 +108,18 @@ pub(crate) fn math_edit(
     })
 }
 
-fn block_start(preceding: &str, fenced: &FencedCode) -> Option<usize> {
+fn active_block_start(preceding: &str, fenced: &FencedCode) -> Option<usize> {
     let mut start = None;
     let mut offset = 0;
     for line in preceding.split_inclusive('\n') {
-        let end = offset + line.len();
         if !fenced.contains(offset) {
             if is_block_marker(line) {
-                start = Some(end);
+                start = Some(offset);
             } else if math_code(line).1.is_some() {
                 start = None;
             }
         }
-        offset = end;
+        offset += line.len();
     }
     start
 }
@@ -256,21 +245,45 @@ pub(crate) struct ResultSpan {
     pub(crate) range: Range<usize>,
     pub(crate) equals: usize,
     pub(crate) line_end: usize,
+    pub(crate) comment_body: Option<usize>,
 }
+
+impl ResultSpan {
+    pub(crate) fn contains_comment_edit(&self, range: &Range<usize>) -> bool {
+        self.comment_body
+            .is_some_and(|start| range.start >= start && range.end <= self.line_end)
+    }
+}
+
+type MathResults = Vec<(ResultSpan, Option<String>)>;
 
 pub(crate) fn math_results(
     text: &Rope,
     tracked_markers: &[usize],
-) -> Vec<(ResultSpan, Option<String>)> {
+    new_markers: Option<&[usize]>,
+) -> MathResults {
     let source = text.to_string();
     if !has_math_block(&source) {
         return Vec::new();
     }
     let fenced = FencedCode::parse(text);
+    scan_results(&source, 0, &fenced, tracked_markers, new_markers, None).0
+}
+
+fn scan_results(
+    source: &str,
+    mut offset: usize,
+    fenced: &FencedCode,
+    tracked_markers: &[usize],
+    new_markers: Option<&[usize]>,
+    shared_deadline: Option<&Deadline>,
+) -> (MathResults, Option<Context>) {
     let mut calculator = None;
-    let mut offset = 0;
     let mut results = Vec::new();
     for line in source.split_inclusive('\n') {
+        if shared_deadline.is_some_and(Interrupt::should_interrupt) {
+            break;
+        }
         let start = offset;
         offset += line.len();
         let line = line.trim_end_matches(['\r', '\n']);
@@ -286,50 +299,66 @@ pub(crate) fn math_results(
             && let Some((input, old_result)) = code.split_once('=')
         {
             let equals = start + input.len();
-            let deadline = Deadline(Instant::now() + MAX_EVALUATION_TIME);
-            let statement = Statement::parse(input);
-            let result = statement.as_ref().and_then(|statement| {
-                let result = statement.evaluate(calculator, &deadline)?;
-                Some(display_result(
-                    result,
-                    statement.expression,
-                    calculator,
-                    &deadline,
-                ))
-            });
-            let old_result = old_result.trim();
             let tracked = tracked_markers.contains(&equals);
-            if result.is_some()
-                || matches!(old_result, UNAVAILABLE_RESULT | "?")
-                || tracked
-                || (old_result.is_empty()
-                    && statement.is_some_and(|statement| statement.looks_like_calculation()))
-            {
-                let suffix_start = input.trim_end().len();
-                let suffix_end = if code.len() == line.len() {
-                    code.len()
-                } else {
-                    code.trim_end().len()
-                };
-                let gap = &input[suffix_start..];
-                let gap = if tracked && !gap.is_empty() { gap } else { " " };
-                let suffix = format!("{gap}= {}", result.as_deref().unwrap_or(UNAVAILABLE_RESULT));
-                let replacement = (code[suffix_start..suffix_end] != suffix).then_some(suffix);
-                results.push((
-                    ResultSpan {
-                        range: start + suffix_start..start + suffix_end,
-                        equals,
-                        line_end: start + line.len(),
-                    },
-                    replacement,
-                ));
+            let inserted = new_markers.is_some_and(|markers| markers.contains(&equals));
+            if tracked || inserted || new_markers.is_none() {
+                let deadline = shared_deadline
+                    .copied()
+                    .unwrap_or_else(|| Deadline(Instant::now() + MAX_EVALUATION_TIME));
+                let statement = Statement::parse(input);
+                // Fend updates variables and ans during evaluation. Commit only when
+                // the row belongs to the calculation, even if its expression is valid.
+                let mut candidate = calculator.clone();
+                let result = statement
+                    .as_ref()
+                    .and_then(|statement| evaluate_statement(statement, &mut candidate, &deadline));
+                let old_result = old_result.trim();
+                let calculation =
+                    statement.is_some_and(|statement| statement.looks_like_calculation());
+                let matches_saved = result.as_deref() == Some(old_result)
+                    || (old_result == UNAVAILABLE_RESULT && result.is_none() && calculation);
+                if tracked || matches_saved || (inserted && old_result.is_empty() && calculation) {
+                    if result.is_some() {
+                        *calculator = candidate;
+                    }
+                    let suffix_start = input.trim_end().len();
+                    let suffix_end = code.trim_end().len();
+                    let gap = &input[suffix_start..];
+                    let gap = if tracked && !gap.is_empty() { gap } else { " " };
+                    let answer = result.as_deref().unwrap_or(UNAVAILABLE_RESULT);
+                    let replacement = (old_result != answer).then(|| format!("{gap}= {answer}"));
+                    results.push((
+                        ResultSpan {
+                            range: start + suffix_start..start + suffix_end,
+                            equals,
+                            line_end: start + line.len(),
+                            comment_body: comment_offset(line.bytes())
+                                .map(|offset| start + offset + 2),
+                        },
+                        replacement,
+                    ));
+                }
             }
         }
         if terminator.is_some() {
             calculator = None;
         }
     }
-    results
+    (results, calculator)
+}
+
+fn evaluate_statement(
+    statement: &Statement<'_>,
+    calculator: &mut Context,
+    deadline: &Deadline,
+) -> Option<String> {
+    let result = statement.evaluate(calculator, deadline)?;
+    Some(display_result(
+        result,
+        statement.expression,
+        calculator,
+        deadline,
+    ))
 }
 
 fn calculator_context() -> Context {
@@ -441,6 +470,7 @@ fn display_result(
     }
 }
 
+#[derive(Clone, Copy)]
 struct Deadline(Instant);
 
 impl Interrupt for Deadline {
@@ -487,7 +517,12 @@ mod tests {
 
     fn press_at_end(note: &str, trigger: MathTrigger) -> Option<String> {
         let caret = note.len();
-        let edit = math_edit(&Rope::from(note), caret..caret, trigger)?;
+        let text = Rope::from(note);
+        let markers = math_results(&text, &[], None)
+            .into_iter()
+            .map(|(span, _)| span.equals)
+            .collect::<Vec<_>>();
+        let edit = math_edit(&text, caret..caret, trigger, &markers)?;
         let mut result = note.to_owned();
         result.replace_range(edit.range, &edit.replacement);
         assert_eq!(edit.selection_after, result.len()..result.len());
@@ -524,7 +559,7 @@ mod tests {
 
     #[test]
     fn replays_assignments_from_source_within_each_block() {
-        let block = "math:\nx: 5.2 * 5 = 26\nx: x + 3 = 30\n// x: 99 = 99;\nplain text";
+        let block = "math:\nx: 5.2 * 5 = 26\nx: x + 3 = 29\n// x: 99 = 99;\nplain text";
         let note = format!("{block}\nx + 2");
         assert_eq!(
             press_at_end(&note, MathTrigger::Equals),
@@ -540,6 +575,19 @@ mod tests {
             press_at_end(&note, MathTrigger::Equals),
             Some(format!("{note} = n/a"))
         );
+    }
+
+    #[test]
+    fn skips_unrecognized_rows_when_replaying_variables_and_ans() {
+        let note = "math:\nx: 5 = 5\nx: 9 = estimate\n2026 = project kickoff\nx + ans";
+        assert_eq!(
+            press_at_end(note, MathTrigger::Equals),
+            Some(format!("{note} = 10"))
+        );
+        let note = format!("{note} = 10\nx + ans = 15");
+        let spans = math_results(&Rope::from(note.as_str()), &[], None);
+        assert_eq!(spans.len(), 3);
+        assert!(spans.iter().all(|(_, replacement)| replacement.is_none()));
     }
 
     #[test]
@@ -563,7 +611,7 @@ mod tests {
     fn updates_an_existing_result_and_keeps_the_inline_comment() {
         let note = "math:\n8 * 2 = 8  // keep this; café\n";
         let caret = note.find('=').unwrap();
-        let edit = math_edit(&Rope::from(note), caret..caret, MathTrigger::Equals).unwrap();
+        let edit = math_edit(&Rope::from(note), caret..caret, MathTrigger::Equals, &[]).unwrap();
         let mut result = note.to_owned();
         result.replace_range(edit.range, &edit.replacement);
         assert_eq!(result, "math:\n8 * 2 = 16  // keep this; café\n");
@@ -583,7 +631,7 @@ mod tests {
     fn keeps_the_terminator_when_refreshing_a_result() {
         let note = "math:\n8 * 2 = 8;\nplain text";
         let caret = note.find('=').unwrap();
-        let edit = math_edit(&Rope::from(note), caret..caret, MathTrigger::Equals).unwrap();
+        let edit = math_edit(&Rope::from(note), caret..caret, MathTrigger::Equals, &[]).unwrap();
         let mut result = note.to_owned();
         result.replace_range(edit.range, &edit.replacement);
         assert_eq!(result, "math:\n8 * 2 = 16;\nplain text");

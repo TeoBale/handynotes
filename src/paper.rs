@@ -226,6 +226,7 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
     let click_state = state.clone();
     let key_state = state.clone();
     let math = note.math.clone();
+    let enter_math = math.clone();
     let click_links = note.links.clone();
     let hover_links = note.links.clone();
     let hover_state = state.clone();
@@ -241,7 +242,9 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
         .pr(px(6.))
         .capture_action(move |action: &Enter, window, cx| {
             if !action.shift {
-                if !action.secondary && apply_math(&enter_state, MathTrigger::Return, window, cx) {
+                if !action.secondary
+                    && apply_math(&enter_state, &enter_math, MathTrigger::Return, window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }
@@ -312,7 +315,7 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
             if stroke.key_char.as_deref() == Some("=")
                 && !stroke.modifiers.platform
                 && !stroke.modifiers.control
-                && apply_math(&key_state, MathTrigger::Equals, window, cx)
+                && apply_math(&key_state, &math, MathTrigger::Equals, window, cx)
             {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -386,6 +389,7 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
 
 fn apply_math(
     editor: &Entity<EditorState>,
+    math: &RefCell<MathEditing>,
     trigger: MathTrigger,
     window: &mut Window,
     cx: &mut App,
@@ -394,13 +398,19 @@ fn apply_math(
     if !state.is_editable() {
         return false;
     }
-    let Some(edit) = math_edit(state.text(), state.selected_range(), trigger) else {
+    let Some(edit) = math_edit(
+        state.text(),
+        state.selected_range(),
+        trigger,
+        &math.borrow().tracked_markers(),
+    ) else {
         return false;
     };
     editor.update(cx, |state, cx| {
         if state.marked_text_range(window, cx).is_some() {
             return false;
         }
+        math.borrow_mut().register_submission(&edit);
         edit.apply(state, window, cx);
         true
     })
