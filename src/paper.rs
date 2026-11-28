@@ -9,8 +9,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::{Sizable, Size};
 use gpui_kit::{
     Animation, AnimationExt, App, AppContext as _, Bounds, ClickEvent, Context, Entity,
-    EntityInputHandler, FontWeight, HighlightStyle, HitboxBehavior, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Pixels, Point, SharedString,
+    EntityInputHandler, FontFeatures, FontWeight, HighlightStyle, HitboxBehavior,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, SharedString,
     StatefulInteractiveElement, StrikethroughStyle, Styled, UnderlineStyle, Window, canvas,
     combine_highlights, div, ease_out_quint, fill, font, point, px, rgb, size,
 };
@@ -304,6 +304,8 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
                 .with_size(Size::XSmall)
                 .h(gpui_kit::relative(1.0))
                 .font_family(NOTE_FONT)
+                // Inter otherwise swaps math glyphs based on neighboring characters.
+                .font_features(FontFeatures::disable_ligatures())
                 .text_color(rgb(INK))
                 .text_size(NOTE_FONT_SIZE)
                 .line_height(px(23.)),

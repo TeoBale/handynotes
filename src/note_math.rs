@@ -190,9 +190,10 @@ pub(crate) fn math_results(
                 ))
             });
             let old_result = old_result.trim();
+            let tracked = tracked_markers.contains(&equals);
             if result.is_some()
                 || matches!(old_result, UNAVAILABLE_RESULT | "?")
-                || tracked_markers.contains(&equals)
+                || tracked
                 || (old_result.is_empty()
                     && statement.is_some_and(|statement| statement.looks_like_calculation()))
             {
@@ -202,7 +203,9 @@ pub(crate) fn math_results(
                 } else {
                     code.trim_end().len()
                 };
-                let suffix = format!(" = {}", result.as_deref().unwrap_or(UNAVAILABLE_RESULT));
+                let gap = &input[suffix_start..];
+                let gap = if tracked && !gap.is_empty() { gap } else { " " };
+                let suffix = format!("{gap}= {}", result.as_deref().unwrap_or(UNAVAILABLE_RESULT));
                 let replacement = (code[suffix_start..suffix_end] != suffix).then_some(suffix);
                 results.push((
                     ResultSpan {

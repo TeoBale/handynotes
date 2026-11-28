@@ -42,8 +42,9 @@ impl MathEditing {
 
     pub(crate) fn blocks_typing(&self, selection: &Range<usize>, delimiter: bool) -> bool {
         self.spans.iter().any(|span| {
-            (selection.start > span.range.start
-                || ((delimiter || !selection.is_empty()) && selection.start == span.range.start))
+            (selection.start > span.equals
+                || (!selection.is_empty() && selection.start == span.equals)
+                || (delimiter && selection.start >= span.range.start))
                 && selection.end <= span.line_end
         })
     }
@@ -148,7 +149,10 @@ impl MathEditing {
                 let width = replacement.as_ref().map_or(span.range.len(), String::len);
                 let equals = replacement
                     .as_ref()
-                    .map_or(span.equals.saturating_add_signed(shift), |_| start + 1);
+                    .and_then(|suffix| suffix.find('='))
+                    .map_or(span.equals.saturating_add_signed(shift), |separator| {
+                        start + separator
+                    });
                 shift += width as isize - span.range.len() as isize;
                 ResultSpan {
                     range: start..start + width,
@@ -159,7 +163,14 @@ impl MathEditing {
             .collect();
         for (span, replacement) in results.into_iter().rev() {
             if let Some(replacement) = replacement {
-                move_selection(&mut selection_after, &span.range, replacement.len());
+                // The expression-side caret stays before any space added with the result.
+                for offset in [&mut selection_after.start, &mut selection_after.end] {
+                    if *offset >= span.range.end {
+                        *offset = *offset - span.range.len() + replacement.len();
+                    } else if *offset > span.equals {
+                        *offset = span.range.start + replacement.len();
+                    }
+                }
                 accepted.replace_range(span.range, &replacement);
             }
         }
@@ -231,19 +242,20 @@ fn protect<'a>(
         if span.range.start > range.end {
             break;
         }
-        if range.is_empty() && range.start > span.range.start {
-            return text
-                .starts_with(['\r', '\n'])
-                .then_some((span.line_end..span.line_end, text));
+        if range.is_empty() && range.start >= span.range.start && text.starts_with(['\r', '\n']) {
+            return Some((span.line_end..span.line_end, text));
+        }
+        if range.is_empty() && range.start > span.equals {
+            return None;
         }
         if !range.is_empty()
-            && range.start >= span.range.start
+            && range.start >= span.equals
             && range.end <= span.line_end
             && !text.is_empty()
         {
             return None;
         }
-        if range.start < span.range.end && range.end > span.range.start {
+        if range.start < span.range.end && range.end > span.equals {
             range.start = range.start.min(span.range.start);
             range.end = range.end.max(span.range.end);
         } else if range.start >= span.range.end
@@ -340,10 +352,31 @@ mod tests {
         let mut math = MathEditing::new(Rope::from(source));
         let offset = source.find('3').unwrap();
         let (text, selection) = input(&mut math, offset..offset + 1, "");
-        assert_eq!(text.to_string(), "math:\n5 + = n/a");
+        assert_eq!(text.to_string(), "math:\n5 +  = n/a");
         let caret = selection.start.min("math:\n5 +".len());
         let (text, _) = input(&mut math, caret..caret, " 4");
-        assert_eq!(text.to_string(), "math:\n5 + 4 = 9");
+        assert_eq!(text.to_string(), "math:\n5 + 4  = 9");
+    }
+
+    #[test]
+    fn extends_an_expression_at_the_equals_sign_without_moving_into_the_result() {
+        let source = "math:\n5 + 3 = 8";
+        let mut math = MathEditing::new(Rope::from(source));
+        let equals = source.find('=').unwrap();
+        let mut selection = equals..equals;
+        assert!(math.blocks_typing(&selection, true));
+        for character in ["*", " ", "2", "0"] {
+            assert!(!math.blocks_typing(&selection, false));
+            let caret = selection.start + character.len();
+            let (_, after) = input(&mut math, selection, character);
+            assert_eq!(after, caret..caret);
+            selection = after;
+        }
+        assert_eq!(math.text.to_string(), "math:\n5 + 3 * 20 = 65");
+        let equals = math.spans[0].equals;
+        assert!(math.blocks_typing(&(equals + 1..equals + 1), false));
+        let (text, _) = input(&mut math, equals - 2..equals, "1 ");
+        assert_eq!(text.to_string(), "math:\n5 + 3 * 21 = 68");
     }
 
     #[test]
