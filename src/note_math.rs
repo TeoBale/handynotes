@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ops::Range,
     time::{Duration, Instant},
 };
@@ -32,10 +33,7 @@ pub(crate) fn math_edit(
         return None;
     }
     let line = text.slice(line_start..line_end).to_string();
-    let uncommented = before_comment(&line);
-    let code = uncommented
-        .split_once(';')
-        .map_or(uncommented, |(code, _)| code);
+    let (code, terminator) = math_code(&line);
     let (input, end) = match trigger {
         MathTrigger::Equals => {
             let start = selection.start - line_start;
@@ -55,7 +53,7 @@ pub(crate) fn math_edit(
             (&code[..start], end)
         }
         MathTrigger::Return => {
-            if selection != (line_end..line_end) || code.len() != uncommented.len() {
+            if selection != (line_end..line_end) || terminator.is_some() {
                 return None;
             }
             let input = match code.split_once('=') {
@@ -69,7 +67,7 @@ pub(crate) fn math_edit(
     };
     let statement = Statement::parse(input)?;
     let preceding = text.slice(0..line_start).to_string();
-    if !preceding.contains("math:") {
+    if !has_math_block(&preceding) {
         return None;
     }
     let fenced = FencedCode::parse(text);
@@ -126,9 +124,9 @@ fn block_start(preceding: &str, fenced: &FencedCode) -> Option<usize> {
     for line in preceding.split_inclusive('\n') {
         let end = offset + line.len();
         if !fenced.contains(offset) {
-            if line.trim() == "math:" {
+            if is_block_marker(line) {
                 start = Some(end);
-            } else if before_comment(line).contains(';') {
+            } else if math_code(line).1.is_some() {
                 start = None;
             }
         }
@@ -139,6 +137,119 @@ fn block_start(preceding: &str, fenced: &FencedCode) -> Option<usize> {
 
 fn before_comment(line: &str) -> &str {
     &line[..comment_offset(line.bytes()).unwrap_or(line.len())]
+}
+
+fn is_block_marker(line: &str) -> bool {
+    line.trim().eq_ignore_ascii_case("math:")
+}
+
+pub(crate) fn has_math_block(source: &str) -> bool {
+    source.lines().any(is_block_marker)
+}
+
+fn math_code(line: &str) -> (&str, Option<usize>) {
+    let uncommented = before_comment(line);
+    let terminator = uncommented.find(';');
+    (
+        &uncommented[..terminator.unwrap_or(uncommented.len())],
+        terminator,
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MathSyntax {
+    Marker,
+    Variable,
+    Currency,
+}
+
+pub(crate) fn math_syntax(source: &str, fenced: &FencedCode) -> Vec<(Range<usize>, MathSyntax)> {
+    let mut spans = Vec::new();
+    let mut variables = HashSet::new();
+    let mut active = false;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if fenced.contains(start) {
+            continue;
+        }
+        if is_block_marker(line) {
+            active = true;
+            variables.clear();
+            let marker = start + line.len() - line.trim_start().len();
+            spans.push((marker..marker + "math:".len(), MathSyntax::Marker));
+        } else if active {
+            let (code, terminator) = math_code(line);
+            let (input, submitted) = code
+                .split_once('=')
+                .map_or((code, false), |(input, _)| (input, true));
+            if let Some(statement) = Statement::parse(input)
+                && !statement.expression.starts_with("//")
+                && (submitted
+                    || statement.looks_like_calculation()
+                    || is_conversion(statement.expression)
+                    || statement
+                        .expression
+                        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+                        .next()
+                        .is_some_and(|word| variables.contains(word)))
+            {
+                if let Some(name) = statement.name {
+                    let pos = start + input.len() - input.trim_start().len();
+                    spans.push((pos..pos + name.len(), MathSyntax::Variable));
+                }
+                let expression_start = start + input.trim_end().len() - statement.expression.len();
+                math_expression_syntax(
+                    statement.expression,
+                    expression_start,
+                    &variables,
+                    &mut spans,
+                );
+                if submitted && let Some(name) = statement.name {
+                    variables.insert(name);
+                }
+            }
+            if let Some(terminator) = terminator {
+                let pos = start + terminator;
+                spans.push((pos..pos + 1, MathSyntax::Marker));
+                active = false;
+            }
+        }
+    }
+    spans
+}
+
+fn math_expression_syntax(
+    expression: &str,
+    start: usize,
+    variables: &HashSet<&str>,
+    spans: &mut Vec<(Range<usize>, MathSyntax)>,
+) {
+    let mut chars = expression.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        let begin = start + offset;
+        if "$€£¥".contains(ch) {
+            spans.push((begin..begin + ch.len_utf8(), MathSyntax::Currency));
+        } else if ch.is_alphabetic() || ch == '_' {
+            while chars
+                .next_if(|(_, ch)| ch.is_alphanumeric() || *ch == '_')
+                .is_some()
+            {}
+            let end = chars.peek().map_or(expression.len(), |(end, _)| *end);
+            let word = &expression[offset..end];
+            let syntax = if variables.contains(word) {
+                Some(MathSyntax::Variable)
+            } else if is_currency(word) {
+                Some(MathSyntax::Currency)
+            } else {
+                None
+            };
+            if let Some(syntax) = syntax {
+                spans.push((begin..start + end, syntax));
+            }
+        }
+    }
 }
 
 pub(crate) struct ResultSpan {
@@ -152,7 +263,7 @@ pub(crate) fn math_results(
     tracked_markers: &[usize],
 ) -> Vec<(ResultSpan, Option<String>)> {
     let source = text.to_string();
-    if !source.contains("math:") {
+    if !has_math_block(&source) {
         return Vec::new();
     }
     let fenced = FencedCode::parse(text);
@@ -166,14 +277,11 @@ pub(crate) fn math_results(
         if fenced.contains(start) {
             continue;
         }
-        if line.trim() == "math:" {
+        if is_block_marker(line) {
             calculator = Some(calculator_context());
             continue;
         }
-        let uncommented = before_comment(line);
-        let (code, ends_block) = uncommented
-            .split_once(';')
-            .map_or((uncommented, false), |(code, _)| (code, true));
+        let (code, terminator) = math_code(line);
         if let Some(calculator) = &mut calculator
             && let Some((input, old_result)) = code.split_once('=')
         {
@@ -217,7 +325,7 @@ pub(crate) fn math_results(
                 ));
             }
         }
-        if ends_block {
+        if terminator.is_some() {
             calculator = None;
         }
     }
@@ -355,10 +463,22 @@ impl ExchangeRateFnV2 for ReferenceRates {
 }
 
 fn exchange_rate(currency: &str) -> Option<f64> {
+    reference_rates()
+        .find_map(|(code, rate)| (code == currency).then(|| rate.parse().ok()).flatten())
+}
+
+fn reference_rates() -> impl Iterator<Item = (&'static str, &'static str)> {
     EXCHANGE_RATES
         .lines()
+        .filter(|line| !line.starts_with('#'))
         .filter_map(|line| line.split_once(' '))
-        .find_map(|(code, rate)| (code == currency).then(|| rate.parse().ok()).flatten())
+}
+
+fn is_currency(word: &str) -> bool {
+    ["euro", "euros", "dollar", "dollars"]
+        .into_iter()
+        .any(|alias| alias.eq_ignore_ascii_case(word))
+        || (word.len() == 3 && reference_rates().any(|(code, _)| code.eq_ignore_ascii_case(word)))
 }
 
 #[cfg(test)]

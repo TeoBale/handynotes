@@ -144,6 +144,7 @@ impl Notebook {
                 if let Some(edit) = edit {
                     state.update(cx, |editor, cx| edit.apply_atomic(editor, window, cx));
                 }
+                this.editor.highlight_math_results(cx);
                 this.save(cx);
                 cx.notify();
             },
@@ -199,6 +200,7 @@ impl Notebook {
             .math
             .borrow_mut()
             .finish_replay(editor.state.read(cx).text().clone());
+        editor.highlight_math_results(cx);
         if self.editor.state == editor.state {
             self.save(cx);
             cx.notify();

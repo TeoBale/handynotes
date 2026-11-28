@@ -3,7 +3,7 @@ use std::{collections::VecDeque, ops::Range};
 use gpui_kit::component::input::{InputEdit, Rope, RopeExt};
 
 use crate::note_edit::TextEdit;
-use crate::note_math::{ResultSpan, math_results};
+use crate::note_math::{ResultSpan, has_math_block, math_results};
 
 const MAX_CORRECTIONS: usize = 1000;
 
@@ -51,6 +51,19 @@ impl MathEditing {
 
     pub(crate) fn is_replaying(&self) -> bool {
         self.replaying
+    }
+
+    pub(crate) fn result_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.spans.iter().map(|span| {
+            let value_start = span.equals + 1;
+            let padding = self
+                .text
+                .slice(value_start..span.range.end)
+                .bytes()
+                .take_while(|byte| byte.is_ascii_whitespace())
+                .count();
+            value_start + padding..span.range.end
+        })
     }
 
     pub(crate) fn begin_replay(&mut self) -> bool {
@@ -105,7 +118,7 @@ impl MathEditing {
         }
 
         let incoming = raw.to_string();
-        if self.spans.is_empty() && !incoming.contains("math:") {
+        if self.spans.is_empty() && !has_math_block(&incoming) {
             self.text = raw.clone();
             return None;
         }
@@ -391,6 +404,20 @@ mod tests {
             text.to_string(),
             "math:\n12 usd in eur * 3 = n/a\nFollow up =\n;\n1 / 0 ="
         );
+    }
+
+    #[test]
+    fn highlights_the_value_after_each_recalculation() {
+        let original = Rope::from("Math:\n5 * 3 = 15;\nPlain = text");
+        let mut math = MathEditing::new(original);
+        let highlighted = |math: &MathEditing| {
+            math.result_ranges()
+                .map(|range| math.text.slice(range).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(highlighted(&math), ["15"]);
+        input(&mut math, 6..7, "50");
+        assert_eq!(highlighted(&math), ["150"]);
     }
 
     #[test]
