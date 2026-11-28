@@ -8,16 +8,18 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::{Sizable, Size};
 use gpui_kit::{
-    Animation, AnimationExt, App, AppContext as _, Bounds, ClickEvent, Context, Entity, FontWeight,
-    HighlightStyle, HitboxBehavior, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Pixels, Point, SharedString, StatefulInteractiveElement, StrikethroughStyle, Styled,
-    UnderlineStyle, Window, canvas, combine_highlights, div, ease_out_quint, fill, font, point, px,
-    rgb, size,
+    Animation, AnimationExt, App, AppContext as _, Bounds, ClickEvent, Context, Entity,
+    EntityInputHandler, FontFeatures, FontWeight, HighlightStyle, HitboxBehavior,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, StrikethroughStyle, Styled, UnderlineStyle, Window, canvas,
+    combine_highlights, div, ease_out_quint, fill, font, point, px, rgb, size,
 };
 
 use crate::list_edit::{FencedCode, ListAction, ListKind, list_edit, list_line, scan_line};
 use crate::markup::{self, Format, WebLink};
-use crate::note_edit::TextEdit;
+use crate::math_editing::MathEditing;
+use crate::note_edit::{TextEdit, comment_offset};
+use crate::note_math::{MathSyntax, MathTrigger, math_edit, math_syntax};
 use crate::note_scroll::{NOTE_MARGIN, NoteScroll};
 
 const NOTE_LANGUAGE: &str = "handynotes-markdown";
@@ -34,6 +36,10 @@ const DOT: u32 = 0xe1eaf3;
 const COMMENT: u32 = 0x525252;
 const LINK: u32 = 0x245a96;
 const COMPLETED_BOX: u32 = 0x9b60bb;
+const MATH_MARKER: u32 = 0x675985;
+const MATH_VARIABLE: u32 = 0x245a96;
+const MATH_CURRENCY: u32 = 0x8b5e48;
+const MATH_RESULT: u32 = 0x356343;
 const COMMENT_PREFIX: &str = "// ";
 const HEADING_COLORS: [u32; 6] = [
     0x89566c, // Dusty rose
@@ -75,9 +81,23 @@ pub fn register_language(cx: &mut App) {
 #[derive(Clone)]
 pub struct NoteEditor {
     pub state: Entity<EditorState>,
+    pub(crate) math: Rc<RefCell<MathEditing>>,
     scroll: NoteScroll,
     links: Rc<RefCell<Vec<WebLink>>>,
     link_hover: TextDecorationCollection,
+    math_results: TextDecorationCollection,
+}
+
+impl NoteEditor {
+    pub(crate) fn highlight_math_results(&self, cx: &mut App) {
+        let decorations = self
+            .math
+            .borrow()
+            .result_ranges()
+            .map(|range| TextDecoration::new(range, math_color(MATH_RESULT)))
+            .collect();
+        self.math_results.set(decorations, cx);
+    }
 }
 
 pub fn editor_state(initial: &str, window: &mut Window, cx: &mut App) -> NoteEditor {
@@ -113,15 +133,22 @@ pub fn editor_state(initial: &str, window: &mut Window, cx: &mut App) -> NoteEdi
         );
         state
     });
-    let link_hover = state.update(cx, |state, cx| {
-        state.create_decorations_collection(Vec::new(), cx)
+    let (link_hover, math_results) = state.update(cx, |state, cx| {
+        (
+            state.create_decorations_collection(Vec::new(), cx),
+            state.create_decorations_collection(Vec::new(), cx),
+        )
     });
-    NoteEditor {
+    let note = NoteEditor {
         state,
+        math: Rc::new(RefCell::new(MathEditing::new(Rope::from(initial)))),
         scroll,
         links,
         link_hover,
-    }
+        math_results,
+    };
+    note.highlight_math_results(cx);
+    note
 }
 
 pub fn toggle_comment(state: &mut EditorState, window: &mut Window, cx: &mut Context<EditorState>) {
@@ -198,6 +225,8 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
     let backspace_state = state.clone();
     let click_state = state.clone();
     let key_state = state.clone();
+    let math = note.math.clone();
+    let enter_math = math.clone();
     let click_links = note.links.clone();
     let hover_links = note.links.clone();
     let hover_state = state.clone();
@@ -213,6 +242,12 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
         .pr(px(6.))
         .capture_action(move |action: &Enter, window, cx| {
             if !action.shift {
+                if !action.secondary
+                    && apply_math(&enter_state, &enter_math, MathTrigger::Return, window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 let action = if action.secondary {
                     ListAction::ToggleCheckbox
                 } else {
@@ -261,6 +296,29 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
             }
         })
         .capture_key_down(move |event, window, cx| {
+            let stroke = &event.keystroke;
+            if !stroke.modifiers.platform
+                && !stroke.modifiers.control
+                && stroke.key_char.as_deref().is_some_and(|key| {
+                    key.chars().all(|ch| !ch.is_control())
+                        && math
+                            .borrow()
+                            .blocks_typing(&key_state.read(cx).selected_range(), key)
+                })
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if stroke.key_char.as_deref() == Some("=")
+                && !stroke.modifiers.platform
+                && !stroke.modifiers.control
+                && apply_math(&key_state, &math, MathTrigger::Equals, window, cx)
+            {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             edit_selected_text(&key_state, event, window, cx)
         })
         .child(
@@ -270,6 +328,8 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
                 .with_size(Size::XSmall)
                 .h(gpui_kit::relative(1.0))
                 .font_family(NOTE_FONT)
+                // Inter otherwise swaps math glyphs based on neighboring characters.
+                .font_features(FontFeatures::disable_ligatures())
                 .text_color(rgb(INK))
                 .text_size(NOTE_FONT_SIZE)
                 .line_height(px(23.)),
@@ -323,6 +383,35 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
             .inset_0(),
         )
         .child(editor)
+}
+
+fn apply_math(
+    editor: &Entity<EditorState>,
+    math: &RefCell<MathEditing>,
+    trigger: MathTrigger,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let state = editor.read(cx);
+    if !state.is_editable() {
+        return false;
+    }
+    let Some(edit) = math_edit(
+        state.text(),
+        state.selected_range(),
+        trigger,
+        &math.borrow().tracked_markers(),
+    ) else {
+        return false;
+    };
+    editor.update(cx, |state, cx| {
+        if state.marked_text_range(window, cx).is_some() {
+            return false;
+        }
+        math.borrow_mut().register_submission(&edit);
+        edit.apply(state, window, cx);
+        true
+    })
 }
 
 fn clicked_link<'a>(
@@ -529,16 +618,35 @@ struct NoteHighlighter {
     links: Rc<RefCell<Vec<WebLink>>>,
 }
 
+fn math_color(color: u32) -> HighlightStyle {
+    HighlightStyle {
+        color: Some(rgb(color).into()),
+        ..HighlightStyle::default()
+    }
+}
+
 impl NoteHighlighter {
     fn new(text: Rope, links: Rc<RefCell<Vec<WebLink>>>) -> Self {
-        let (inline, found, fenced) = if text
+        let (inline, found, fenced, math) = if text
             .bytes()
             .any(|byte| matches!(byte, b'*' | b'_' | b'~' | b':' | b'.' | b'`'))
         {
             let source = text.to_string();
             markup::parse(&source).map_or_else(Default::default, |root| {
                 let (inline, links) = markup::highlights(&source, &root);
-                (inline, links, FencedCode::from_root(&root, &source))
+                let fenced = FencedCode::from_root(&root, &source);
+                let math = math_syntax(&source, &fenced)
+                    .into_iter()
+                    .map(|(span, kind)| {
+                        let color = match kind {
+                            MathSyntax::Marker => MATH_MARKER,
+                            MathSyntax::Variable => MATH_VARIABLE,
+                            MathSyntax::Currency => MATH_CURRENCY,
+                        };
+                        (span, math_color(color))
+                    })
+                    .collect::<Vec<_>>();
+                (inline, links, fenced, math)
             })
         } else {
             Default::default()
@@ -552,7 +660,7 @@ impl NoteHighlighter {
                 },
             )
         });
-        let inline = combine_highlights(inline, link_styles).collect();
+        let inline = combine_highlights(inline, link_styles.chain(math)).collect();
         links.replace(found);
         Self {
             text,
@@ -722,24 +830,49 @@ fn heading_level(chars: impl Iterator<Item = char>) -> Option<usize> {
         .then_some(markers)
 }
 
-fn comment_offset(bytes: impl Iterator<Item = u8>) -> Option<usize> {
-    let mut bytes = bytes.enumerate().peekable();
-    // A whitespace boundary allows trailing comments without matching slashes in URLs.
-    let mut at_boundary = true;
-    while let Some((offset, byte)) = bytes.next() {
-        if at_boundary && byte == b'/' && matches!(bytes.peek(), Some((_, b'/'))) {
-            return Some(offset);
-        }
-        at_boundary = matches!(byte, b' ' | b'\t');
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use gpui_kit::base::input::InputEditorStyle;
 
     use super::*;
+
+    #[test]
+    fn styles_math_tokens_in_blocks_while_ignoring_comments_and_fenced_code() {
+        let note = concat!(
+            "price: 10 EUR\n",
+            "  Math:\n",
+            "  price: 12usd in EUR = 10.95€ // usd;\n",
+            "price*price\n",
+            "```\nprice: 30 euro;\n```\n",
+            "price + 2€;\n",
+            "price + 3 USD\n",
+            "math:\nprice + 5\n;\n",
+        );
+        let highlighter = NoteHighlighter::new(Rope::from(note), Rc::default());
+        let resolver = InputEditorStyle::default().highlight_styles;
+        let styled: Vec<_> = highlighter
+            .styles(&(0..note.len()), resolver.as_ref())
+            .into_iter()
+            .filter_map(|(range, style)| style.color.map(|color| (&note[range], color)))
+            .collect();
+        assert_eq!(
+            styled,
+            [
+                ("Math:", rgb(MATH_MARKER).into()),
+                ("price", rgb(MATH_VARIABLE).into()),
+                ("usd", rgb(MATH_CURRENCY).into()),
+                ("EUR", rgb(MATH_CURRENCY).into()),
+                ("// usd;\n", rgb(COMMENT).into()),
+                ("price", rgb(MATH_VARIABLE).into()),
+                ("price", rgb(MATH_VARIABLE).into()),
+                ("price", rgb(MATH_VARIABLE).into()),
+                ("€", rgb(MATH_CURRENCY).into()),
+                (";", rgb(MATH_MARKER).into()),
+                ("math:", rgb(MATH_MARKER).into()),
+                (";", rgb(MATH_MARKER).into()),
+            ]
+        );
+    }
 
     #[test]
     fn strikes_only_completed_labels_outside_fenced_code() {

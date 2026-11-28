@@ -9,6 +9,28 @@ A small macOS scratchpad built with Rust, GPUI and GPUI Kit. While HandyNotes is
 
 Notes live in `~/Library/Application Support/HandyNotes/notes.json`. Blank drafts are saved only after typing. A shortcut conflict appears at the bottom of the window if another application owns Option–N.
 
+## Calculate in a note
+
+For a single-line calculation, type `math: 4 * 2 =` at the start of a line. HandyNotes inserts `8`, and you can finish the line with an optional semicolon.
+
+For a multiline block, write `math:` on its own line, then type `=` after each expression to insert its result. A semicolon ends the block. Plain text and `//` comments can sit between calculations. To add a comment after a result, type a space followed by `//` and your comment.
+
+```text
+math:
+5 + 3 = 8
+log2 8 = 3
+hours: 5.2 * 5
+hours + 2 = 28
+5 km in m = 5000 m
+5 eur * 2 = 10€
+20 eur in usd = 21.91$
+;
+```
+
+Inside the block, `hours: 5.2 * 5` defines a variable. Add `=` if you want to display its value. For conversions such as `5 km in m`, Return also inserts the result. Editing an expression updates its answer and any later calculations that use its variables. Expressions that cannot be calculated show `n/a`. Deleting any part of an answer removes the whole answer and its `=`. Press Return to continue on a new line after a result.
+
+Calculations work offline. Currency conversions use the bundled ECB reference rates dated November 27, 2026. [ECB reference rates](https://www.ecb.europa.eu/stats/policy_and_exchange_rates/euro_reference_exchange_rates/html/index.en.html)
+
 ## Build on macOS
 
 With Rust and Xcode installed, run:
