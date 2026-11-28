@@ -14,6 +14,7 @@ const EXCHANGE_RATES: &str = include_str!("../assets/ecb-reference-rates.txt");
 const MAX_EXPRESSION_BYTES: usize = 512;
 const MAX_EVALUATION_TIME: Duration = Duration::from_millis(25);
 const UNAVAILABLE_RESULT: &str = "n/a";
+const MATH_PREFIX: &str = "math:";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MathTrigger {
@@ -34,11 +35,14 @@ pub(crate) fn math_edit(
         return None;
     }
     let line = text.slice(line_start..line_end).to_string();
-    let (code, terminator) = math_code(&line);
+    let inline_start = math_prefix_end(&line);
+    let code_start = line_start + inline_start.unwrap_or(0);
+    let line = &line[inline_start.unwrap_or(0)..];
+    let (code, terminator) = math_code(line);
     let (input, end) = match trigger {
         MathTrigger::Equals => {
-            let start = selection.start - line_start;
-            let end = selection.end - line_start;
+            let start = selection.start.checked_sub(code_start)?;
+            let end = selection.end - code_start;
             if end > code.len() {
                 return None;
             }
@@ -49,12 +53,13 @@ pub(crate) fn math_edit(
             let end = if code.len() == line.len() {
                 line_end
             } else {
-                line_start + code.trim_end().len()
+                code_start + code.trim_end().len()
             };
             (&code[..start], end)
         }
         MathTrigger::Return => {
-            if selection != (line_end..line_end) || terminator.is_some() {
+            if selection != (line_end..line_end) || (terminator.is_some() && inline_start.is_none())
+            {
                 return None;
             }
             let input = match code.split_once('=') {
@@ -67,34 +72,43 @@ pub(crate) fn math_edit(
         }
     };
     let statement = Statement::parse(input)?;
-    let preceding = text.slice(0..line_start).to_string();
-    if !has_math_block(&preceding) {
+    let preceding = inline_start
+        .is_none()
+        .then(|| text.slice(0..line_start).to_string());
+    if preceding
+        .as_ref()
+        .is_some_and(|source| !source.lines().any(is_block_marker))
+    {
         return None;
     }
     let fenced = FencedCode::parse(text);
     if fenced.contains(line_start) {
         return None;
     }
-    let block_start = active_block_start(&preceding, &fenced)?;
     let deadline = Deadline(Instant::now() + MAX_EVALUATION_TIME);
-    let (_, mut calculator) = scan_results(
-        &preceding[block_start..],
-        block_start,
-        &fenced,
-        tracked_markers,
-        Some(&[]),
-        Some(&deadline),
-    );
-    let calculator = calculator.as_mut()?;
+    let mut calculator = if let Some(preceding) = preceding {
+        let block_start = active_block_start(&preceding, &fenced)?;
+        scan_results(
+            &preceding[block_start..],
+            block_start,
+            &fenced,
+            tracked_markers,
+            Some(&[]),
+            Some(&deadline),
+        )
+        .1?
+    } else {
+        calculator_context()
+    };
     if deadline.should_interrupt() {
         return None;
     }
-    let answer = match evaluate_statement(&statement, calculator, &deadline) {
+    let answer = match evaluate_statement(&statement, &mut calculator, &deadline) {
         Some(answer) => answer,
         None if statement.looks_like_calculation() => UNAVAILABLE_RESULT.to_owned(),
         None => return None,
     };
-    let start = line_start + input.trim_end().len();
+    let start = code_start + input.trim_end().len();
     let mut replacement = format!(" = {answer}");
     if trigger == MathTrigger::Return {
         replacement.push_str(&line[code.trim_end().len()..]);
@@ -115,7 +129,7 @@ fn active_block_start(preceding: &str, fenced: &FencedCode) -> Option<usize> {
         if !fenced.contains(offset) {
             if is_block_marker(line) {
                 start = Some(offset);
-            } else if math_code(line).1.is_some() {
+            } else if math_prefix_end(line).is_none() && math_code(line).1.is_some() {
                 start = None;
             }
         }
@@ -129,20 +143,34 @@ fn before_comment(line: &str) -> &str {
 }
 
 fn is_block_marker(line: &str) -> bool {
-    line.trim().eq_ignore_ascii_case("math:")
+    line.trim().eq_ignore_ascii_case(MATH_PREFIX)
 }
 
-pub(crate) fn has_math_block(source: &str) -> bool {
-    source.lines().any(is_block_marker)
+fn math_prefix_end(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    trimmed
+        .get(..MATH_PREFIX.len())?
+        .eq_ignore_ascii_case(MATH_PREFIX)
+        .then_some(line.len() - trimmed.len() + MATH_PREFIX.len())
+}
+
+pub(crate) fn has_math(source: &str) -> bool {
+    source.lines().any(|line| math_prefix_end(line).is_some())
 }
 
 fn math_code(line: &str) -> (&str, Option<usize>) {
     let uncommented = before_comment(line);
     let terminator = uncommented.find(';');
-    (
-        &uncommented[..terminator.unwrap_or(uncommented.len())],
-        terminator,
-    )
+    let mut code = &uncommented[..terminator.unwrap_or(uncommented.len())];
+    // Keep the first slash of a comment outside the answer while the user types the second.
+    if let Some((_, answer)) = code.split_once('=')
+        && let Some(before_slash) = answer.trim_end_matches([' ', '\t']).strip_suffix('/')
+        && before_slash.ends_with([' ', '\t'])
+        && !before_slash.trim().is_empty()
+    {
+        code = &code[..code.len() - answer.len() + before_slash.len()];
+    }
+    (code, terminator)
 }
 
 #[derive(Clone, Copy)]
@@ -163,13 +191,29 @@ pub(crate) fn math_syntax(source: &str, fenced: &FencedCode) -> Vec<(Range<usize
         if fenced.contains(start) {
             continue;
         }
-        if is_block_marker(line) {
-            active = true;
-            variables.clear();
-            let marker = start + line.len() - line.trim_start().len();
-            spans.push((marker..marker + "math:".len(), MathSyntax::Marker));
-        } else if active {
-            let (code, terminator) = math_code(line);
+        let inline_start = math_prefix_end(line);
+        if let Some(prefix_end) = inline_start {
+            let marker_end = start + prefix_end;
+            spans.push((
+                marker_end - MATH_PREFIX.len()..marker_end,
+                MathSyntax::Marker,
+            ));
+            if is_block_marker(line) {
+                active = true;
+                variables.clear();
+                continue;
+            }
+        }
+        if active || inline_start.is_some() {
+            let inline_variables = HashSet::new();
+            let known_variables = if inline_start.is_some() {
+                &inline_variables
+            } else {
+                &variables
+            };
+            let code_start = inline_start.unwrap_or(0);
+            let start = start + code_start;
+            let (code, terminator) = math_code(&line[code_start..]);
             let (input, submitted) = code
                 .split_once('=')
                 .map_or((code, false), |(input, _)| (input, true));
@@ -182,7 +226,7 @@ pub(crate) fn math_syntax(source: &str, fenced: &FencedCode) -> Vec<(Range<usize
                         .expression
                         .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
                         .next()
-                        .is_some_and(|word| variables.contains(word)))
+                        .is_some_and(|word| known_variables.contains(word)))
             {
                 if let Some(name) = statement.name {
                     let pos = start + input.len() - input.trim_start().len();
@@ -192,17 +236,22 @@ pub(crate) fn math_syntax(source: &str, fenced: &FencedCode) -> Vec<(Range<usize
                 math_expression_syntax(
                     statement.expression,
                     expression_start,
-                    &variables,
+                    known_variables,
                     &mut spans,
                 );
-                if submitted && let Some(name) = statement.name {
+                if inline_start.is_none()
+                    && submitted
+                    && let Some(name) = statement.name
+                {
                     variables.insert(name);
                 }
             }
             if let Some(terminator) = terminator {
                 let pos = start + terminator;
                 spans.push((pos..pos + 1, MathSyntax::Marker));
-                active = false;
+                if inline_start.is_none() {
+                    active = false;
+                }
             }
         }
     }
@@ -263,7 +312,7 @@ pub(crate) fn math_results(
     new_markers: Option<&[usize]>,
 ) -> MathResults {
     let source = text.to_string();
-    if !has_math_block(&source) {
+    if !has_math(&source) {
         return Vec::new();
     }
     let fenced = FencedCode::parse(text);
@@ -294,11 +343,14 @@ fn scan_results(
             calculator = Some(calculator_context());
             continue;
         }
-        let (code, terminator) = math_code(line);
-        if let Some(calculator) = &mut calculator
+        let inline_start = math_prefix_end(line);
+        let code_start = inline_start.unwrap_or(0);
+        let (code, terminator) = math_code(&line[code_start..]);
+        let mut inline_calculator = inline_start.map(|_| calculator_context());
+        if let Some(calculator) = inline_calculator.as_mut().or(calculator.as_mut())
             && let Some((input, old_result)) = code.split_once('=')
         {
-            let equals = start + input.len();
+            let equals = start + code_start + input.len();
             let tracked = tracked_markers.contains(&equals);
             let inserted = new_markers.is_some_and(|markers| markers.contains(&equals));
             if tracked || inserted || new_markers.is_none() {
@@ -317,7 +369,10 @@ fn scan_results(
                     statement.is_some_and(|statement| statement.looks_like_calculation());
                 let matches_saved = result.as_deref() == Some(old_result)
                     || (old_result == UNAVAILABLE_RESULT && result.is_none() && calculation);
-                if tracked || matches_saved || (inserted && old_result.is_empty() && calculation) {
+                let completes_blank = inserted
+                    && old_result.is_empty()
+                    && (calculation || (inline_start.is_some() && result.is_some()));
+                if tracked || matches_saved || completes_blank {
                     if result.is_some() {
                         *calculator = candidate;
                     }
@@ -329,7 +384,8 @@ fn scan_results(
                     let replacement = (old_result != answer).then(|| format!("{gap}= {answer}"));
                     results.push((
                         ResultSpan {
-                            range: start + suffix_start..start + suffix_end,
+                            range: start + code_start + suffix_start
+                                ..start + code_start + suffix_end,
                             equals,
                             line_end: start + line.len(),
                             comment_body: comment_offset(line.bytes())
@@ -340,7 +396,7 @@ fn scan_results(
                 }
             }
         }
-        if terminator.is_some() {
+        if terminator.is_some() && inline_start.is_none() {
             calculator = None;
         }
     }
@@ -574,6 +630,37 @@ mod tests {
         assert_eq!(
             press_at_end(&note, MathTrigger::Equals),
             Some(format!("{note} = n/a"))
+        );
+    }
+
+    #[test]
+    fn submits_inline_math_with_equals_or_return() {
+        assert_eq!(
+            press_at_end("📝 Notes\n  MaTh: 4 * 2", MathTrigger::Equals),
+            Some("📝 Notes\n  MaTh: 4 * 2 = 8".into())
+        );
+        assert_eq!(
+            press_at_end("math: 4 * 2 = ; // units", MathTrigger::Return),
+            Some("math: 4 * 2 = 8 ; // units\n".into())
+        );
+        assert_eq!(press_at_end("```\nmath: 4 * 2", MathTrigger::Equals), None);
+    }
+
+    #[test]
+    fn inline_calculations_have_their_own_scope() {
+        let source = "math:\nx: 2 = 2\nmath: x: 8 = 8;\nx + 3";
+        assert_eq!(
+            press_at_end(source, MathTrigger::Equals),
+            Some(format!("{source} = 5"))
+        );
+        let source = "math: x: 8 = 8;\nmath: x + 3";
+        assert_eq!(
+            press_at_end(source, MathTrigger::Equals),
+            Some(format!("{source} = n/a"))
+        );
+        assert_eq!(
+            press_at_end("math: 4 * 2 = 8\n5 + 3", MathTrigger::Equals),
+            None
         );
     }
 

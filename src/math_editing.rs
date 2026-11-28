@@ -3,7 +3,7 @@ use std::{collections::VecDeque, ops::Range};
 use gpui_kit::component::input::{InputEdit, Rope, RopeExt};
 
 use crate::note_edit::TextEdit;
-use crate::note_math::{ResultSpan, has_math_block, math_results};
+use crate::note_math::{ResultSpan, has_math, math_results};
 
 const MAX_HISTORY: usize = 1000;
 
@@ -44,13 +44,18 @@ impl MathEditing {
         }
     }
 
-    pub(crate) fn blocks_typing(&self, selection: &Range<usize>, delimiter: bool) -> bool {
+    pub(crate) fn blocks_typing(&self, selection: &Range<usize>, text: &str) -> bool {
         self.spans.iter().any(|span| {
             !span.contains_comment_edit(selection)
                 && (selection.start > span.equals
                     || (!selection.is_empty() && selection.start == span.equals)
-                    || (delimiter && selection.start >= span.range.start))
+                    || (text == "=" && selection.start >= span.range.start))
                 && selection.end <= span.line_end
+                && !(selection == &(span.line_end..span.line_end)
+                    && can_append_to_result(
+                        &self.text.slice(span.range.end..span.line_end).to_string(),
+                        text,
+                    ))
         })
     }
 
@@ -146,7 +151,7 @@ impl MathEditing {
             .filter(|(expected, _)| expected == raw)
             .map(|(_, marker)| marker);
         let incoming = raw.to_string();
-        if self.spans.is_empty() && !has_math_block(&incoming) {
+        if self.spans.is_empty() && !has_math(&incoming) {
             self.text = raw.clone();
             return None;
         }
@@ -311,6 +316,11 @@ fn protect<'a>(
         if range.is_empty() && range.start >= span.range.start && text.starts_with(['\r', '\n']) {
             return Some((span.line_end..span.line_end, text));
         }
+        if range == (span.line_end..span.line_end)
+            && can_append_to_result(&before[span.range.end..span.line_end], text)
+        {
+            continue;
+        }
         if range.is_empty() && range.start > span.equals {
             return None;
         }
@@ -344,6 +354,20 @@ fn protect<'a>(
         }
     }
     Some((range, text))
+}
+
+fn can_append_to_result(suffix: &str, text: &str) -> bool {
+    if text.contains(['\r', '\n']) {
+        return false;
+    }
+    let suffix = format!("{suffix}{text}");
+    let rest = suffix
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix(';')
+        .unwrap_or(&suffix);
+    let comment = rest.trim_start_matches([' ', '\t']);
+    comment.is_empty()
+        || (comment.len() < rest.len() && (comment == "/" || comment.starts_with("//")))
 }
 
 fn changed_text<'a>(before: &str, after: &'a str) -> Option<(Range<usize>, &'a str)> {
@@ -440,9 +464,9 @@ mod tests {
         let mut math = MathEditing::new(Rope::from(source));
         let equals = source.find('=').unwrap();
         let mut selection = equals..equals;
-        assert!(math.blocks_typing(&selection, true));
+        assert!(math.blocks_typing(&selection, "="));
         for character in ["*", " ", "2", "0"] {
-            assert!(!math.blocks_typing(&selection, false));
+            assert!(!math.blocks_typing(&selection, character));
             let caret = selection.start + character.len();
             let (_, after) = input(&mut math, selection, character);
             assert_eq!(after, caret..caret);
@@ -450,7 +474,7 @@ mod tests {
         }
         assert_eq!(math.text.to_string(), "math:\n5 + 3 * 20 = 65");
         let equals = math.spans[0].equals;
-        assert!(math.blocks_typing(&(equals + 1..equals + 1), false));
+        assert!(math.blocks_typing(&(equals + 1..equals + 1), "9"));
         let (text, _) = input(&mut math, equals - 2..equals, "1 ");
         assert_eq!(text.to_string(), "math:\n5 + 3 * 21 = 68");
     }
@@ -503,10 +527,10 @@ mod tests {
         let comment = source.find(" legacy").unwrap();
         let end = source.find("\nplain").unwrap();
         let mut math = MathEditing::new(Rope::from(source));
-        assert!(math.blocks_typing(&(result..result), false));
-        assert!(math.blocks_typing(&(result + 1..result + 1), false));
-        assert!(!math.blocks_typing(&(end..end), false));
-        assert!(!math.blocks_typing(&(comment..end), true));
+        assert!(math.blocks_typing(&(result..result), "9"));
+        assert!(math.blocks_typing(&(result + 1..result + 1), "9"));
+        assert!(!math.blocks_typing(&(end..end), "!"));
+        assert!(!math.blocks_typing(&(comment..end), "="));
         for (range, replacement) in [
             (result..result + 1, "9"),
             (result + 1..result + 1, "9"),
@@ -542,6 +566,57 @@ mod tests {
         }
         let (text, _) = input(&mut math, result..result + 1, "");
         assert_eq!(text.to_string(), "math:\n5 + 3  //\nplain text");
+    }
+
+    #[test]
+    fn starts_comments_after_results_by_typing_or_pasting() {
+        for source in ["math:\n5 + 3 = 8", "  Math: 5 + 3 = 8 ;"] {
+            let mut math = MathEditing::new(Rope::from(source));
+            let mut caret = source.len();
+            for key in [" ", "/", "/", " ", "c", "a", "f", "é"] {
+                assert!(!math.blocks_typing(&(caret..caret), key));
+                let (_, selection) = input(&mut math, caret..caret, key);
+                caret += key.len();
+                assert_eq!(selection, caret..caret);
+                assert_eq!(math.result_ranges().count(), 1);
+            }
+            let expected = format!("{source} // café");
+            assert_eq!(math.text.to_string(), expected);
+
+            let mut math = MathEditing::new(Rope::from(source));
+            let end = source.len();
+            assert!(math.blocks_typing(&(end..end), "9"));
+            let (text, _) = input(&mut math, end..end, "9");
+            assert_eq!(text.to_string(), source);
+            let (text, _) = input(&mut math, end..end, " // café");
+            assert_eq!(text.to_string(), expected);
+
+            let start = source.find('5').unwrap();
+            let (text, _) = input(&mut math, start..start + 1, "16");
+            assert_eq!(
+                text.to_string(),
+                expected.replace("5 + 3 = 8", "16 + 3 = 19")
+            );
+        }
+    }
+
+    #[test]
+    fn completes_pasted_inline_math_and_allows_typing_a_terminator() {
+        let source = "math: 4 * 2 =";
+        let mut math = MathEditing::new(Rope::default());
+        let (text, selection) = input(&mut math, 0..0, source);
+        assert_eq!(text.to_string(), "math: 4 * 2 = 8");
+        assert!(!math.blocks_typing(&selection, ";"));
+        let (text, _) = input(&mut math, selection, ";");
+        assert_eq!(text.to_string(), "math: 4 * 2 = 8;");
+
+        let mut math = MathEditing::new(Rope::default());
+        let (text, _) = input(&mut math, 0..0, "math: 4 * 2 = ;\n5 + 3 =");
+        assert_eq!(text.to_string(), "math: 4 * 2 = 8 ;\n5 + 3 =");
+
+        let end = text.len();
+        let (text, _) = input(&mut math, end..end, "\nmath: floor pi = ;");
+        assert!(text.to_string().ends_with("math: floor pi = 3 ;"));
     }
 
     #[test]
@@ -589,7 +664,7 @@ mod tests {
             let (text, _) = input(&mut math, source.len()..source.len(), "!");
             assert_eq!(text.to_string(), format!("{source}!"));
             let prose = source.find("project").unwrap();
-            assert!(!math.blocks_typing(&(prose..prose), false));
+            assert!(!math.blocks_typing(&(prose..prose), "a"));
             let (text, _) = input(&mut math, prose..prose, "our ");
             assert_eq!(
                 text.to_string(),

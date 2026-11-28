@@ -299,14 +299,12 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
             let stroke = &event.keystroke;
             if !stroke.modifiers.platform
                 && !stroke.modifiers.control
-                && stroke
-                    .key_char
-                    .as_deref()
-                    .is_some_and(|key| key.chars().all(|ch| !ch.is_control()))
-                && math.borrow().blocks_typing(
-                    &key_state.read(cx).selected_range(),
-                    stroke.key_char.as_deref() == Some("="),
-                )
+                && stroke.key_char.as_deref().is_some_and(|key| {
+                    key.chars().all(|ch| !ch.is_control())
+                        && math
+                            .borrow()
+                            .blocks_typing(&key_state.read(cx).selected_range(), key)
+                })
             {
                 window.prevent_default();
                 cx.stop_propagation();

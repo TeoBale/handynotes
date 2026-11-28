@@ -11,7 +11,9 @@ Notes live in `~/Library/Application Support/HandyNotes/notes.json`. Blank draft
 
 ## Calculate in a note
 
-Write `math:` on its own line, then type `=` after an expression to insert its result. A semicolon ends the block. Plain text and `//` comments can sit between calculations.
+For a single-line calculation, type `math: 4 * 2 =` at the start of a line. HandyNotes inserts `8`, and you can finish the line with an optional semicolon.
+
+For a multiline block, write `math:` on its own line, then type `=` after each expression to insert its result. A semicolon ends the block. Plain text and `//` comments can sit between calculations. To add a comment after a result, type a space followed by `//` and your comment.
 
 ```text
 math:
