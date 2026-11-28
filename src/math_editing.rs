@@ -447,6 +447,19 @@ mod tests {
     }
 
     #[test]
+    fn recomputes_results_using_a_bare_assignment_without_rewriting_it() {
+        let source = "test: 99\nmath:\ntest: 4\ntest * 2 = 8\n;\ntest: 100";
+        let mut math = MathEditing::new(Rope::from(source));
+        let value = source.find("4\n").unwrap();
+        let (text, _) = input(&mut math, value..value + 1, "12");
+        assert_eq!(
+            text.to_string(),
+            "test: 99\nmath:\ntest: 12\ntest * 2 = 24\n;\ntest: 100"
+        );
+        assert_eq!(math.result_ranges().count(), 1);
+    }
+
+    #[test]
     fn keeps_activation_when_expression_is_temporarily_invalid() {
         let source = "math:\n5 + 3 = 8";
         let mut math = MathEditing::new(Rope::from(source));

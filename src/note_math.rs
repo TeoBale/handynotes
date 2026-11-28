@@ -65,7 +65,9 @@ pub(crate) fn math_edit(
             let input = match code.split_once('=') {
                 Some((input, result)) if result.trim().is_empty() => input,
                 Some(_) => return None,
-                None if is_conversion(code) => code,
+                None if is_conversion(code) && (inline_start.is_some() || !code.contains(':')) => {
+                    code
+                }
                 None => return None,
             };
             (input, line_end)
@@ -240,7 +242,6 @@ pub(crate) fn math_syntax(source: &str, fenced: &FencedCode) -> Vec<(Range<usize
                     &mut spans,
                 );
                 if inline_start.is_none()
-                    && submitted
                     && let Some(name) = statement.name
                 {
                     variables.insert(name);
@@ -329,6 +330,11 @@ fn scan_results(
 ) -> (MathResults, Option<Context>) {
     let mut calculator = None;
     let mut results = Vec::new();
+    let deadline = || {
+        shared_deadline
+            .copied()
+            .unwrap_or_else(|| Deadline(Instant::now() + MAX_EVALUATION_TIME))
+    };
     for line in source.split_inclusive('\n') {
         if shared_deadline.is_some_and(Interrupt::should_interrupt) {
             break;
@@ -354,9 +360,7 @@ fn scan_results(
             let tracked = tracked_markers.contains(&equals);
             let inserted = new_markers.is_some_and(|markers| markers.contains(&equals));
             if tracked || inserted || new_markers.is_none() {
-                let deadline = shared_deadline
-                    .copied()
-                    .unwrap_or_else(|| Deadline(Instant::now() + MAX_EVALUATION_TIME));
+                let deadline = deadline();
                 let statement = Statement::parse(input);
                 // Fend updates variables and ans during evaluation. Commit only when
                 // the row belongs to the calculation, even if its expression is valid.
@@ -394,6 +398,15 @@ fn scan_results(
                         replacement,
                     ));
                 }
+            }
+        } else if inline_start.is_none()
+            && let Some(calculator) = &mut calculator
+            && let Some(statement) = Statement::parse(code)
+            && statement.name.is_some()
+        {
+            let mut candidate = calculator.clone();
+            if statement.evaluate(&mut candidate, &deadline()).is_some() {
+                *calculator = candidate;
             }
         }
         if terminator.is_some() && inline_start.is_none() {
@@ -630,6 +643,28 @@ mod tests {
         assert_eq!(
             press_at_end(&note, MathTrigger::Equals),
             Some(format!("{note} = n/a"))
+        );
+    }
+
+    #[test]
+    fn uses_bare_assignments_only_inside_multiline_math_blocks() {
+        let source = "test: 99\nmath:\ntest: 4 // hours\ntest: bogus\n```\ntest: 88\n```\ntest * 2";
+        assert_eq!(
+            press_at_end(source, MathTrigger::Equals),
+            Some(format!("{source} = 8"))
+        );
+        let source = "test: 99\nmath:\ntest * 2";
+        assert_eq!(
+            press_at_end(source, MathTrigger::Equals),
+            Some(format!("{source} = n/a"))
+        );
+        assert_eq!(
+            press_at_end("math:\ntest: 4\n;\ntest * 2", MathTrigger::Equals),
+            None
+        );
+        assert_eq!(
+            press_at_end("math:\nlength: 5 km in m", MathTrigger::Return),
+            None
         );
     }
 
