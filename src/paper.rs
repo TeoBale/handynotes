@@ -1,6 +1,8 @@
 use std::{borrow::Cow, cell::RefCell, ops::Range, rc::Rc, time::Duration};
 
-use gpui_kit::base::input::{AutoClosingPair, Backspace, Enter, set_language_config};
+use gpui_kit::base::input::{
+    AutoClosingPair, Backspace, Copy, Cut, Enter, Paste, set_language_config,
+};
 use gpui_kit::component::input::language_config::LanguageConfig;
 use gpui_kit::component::input::{
     DisplayPoint, Editor, EditorState, FoldRange, HighlightStyleResolver, InputEdit,
@@ -18,7 +20,10 @@ use gpui_kit::{
 use crate::list_edit::{FencedCode, ListAction, ListKind, list_edit, list_line, scan_line};
 use crate::markup::{self, Format, WebLink};
 use crate::math_editing::MathEditing;
-use crate::note_edit::{LineDirection, LineMove, TextEdit, comment_offset};
+use crate::note_edit::{
+    LineDirection, LineMove, TextEdit, comment_offset, copy_line, cut_line, expand_line_selection,
+    paste_line,
+};
 use crate::note_math::{MathSyntax, MathTrigger, math_edit, math_syntax};
 use crate::note_scroll::{NOTE_MARGIN, NoteScroll};
 
@@ -223,6 +228,9 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
     let scroll_state = state.clone();
     let enter_state = state.clone();
     let backspace_state = state.clone();
+    let copy_state = state.clone();
+    let cut_state = state.clone();
+    let paste_state = state.clone();
     let click_state = state.clone();
     let key_state = state.clone();
     let math = note.math.clone();
@@ -258,6 +266,35 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
         })
         .capture_action(move |_: &Backspace, window, cx| {
             handle_list_action(&backspace_state, ListAction::RemoveEmpty, window, cx);
+        })
+        .capture_action(move |_: &Copy, _, cx| {
+            let state = copy_state.read(cx);
+            if !state.is_copyable() && state.text().len() > 0 {
+                cx.write_to_clipboard(copy_line(state.text(), state.cursor()));
+                cx.stop_propagation();
+            }
+        })
+        .capture_action(move |_: &Cut, window, cx| {
+            let state = cut_state.read(cx);
+            if state.is_editable() && !state.is_copyable() && state.text().len() > 0 {
+                let caret = state.cursor();
+                let item = copy_line(state.text(), caret);
+                let edit = cut_line(state.text(), caret);
+                cx.write_to_clipboard(item);
+                cut_state.update(cx, |state, cx| edit.apply(state, window, cx));
+                cx.stop_propagation();
+            }
+        })
+        .capture_action(move |_: &Paste, window, cx| {
+            let state = paste_state.read(cx);
+            if state.is_editable()
+                && !state.is_copyable()
+                && let Some(item) = cx.read_from_clipboard()
+                && let Some(edit) = paste_line(state.text(), state.cursor(), item)
+            {
+                paste_state.update(cx, |state, cx| edit.apply(state, window, cx));
+                cx.stop_propagation();
+            }
         })
         .on_click(move |event, window, cx| {
             if let Some(link) =
@@ -298,6 +335,15 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
         .capture_key_down(move |event, window, cx| {
             let stroke = &event.keystroke;
             let modifiers = stroke.modifiers;
+            if modifiers.platform && modifiers.number_of_modifiers() == 1 && stroke.key == "l" {
+                key_state.update(cx, |state, cx| {
+                    let selection = expand_line_selection(state.text(), state.selected_range());
+                    state.set_selected_range(selection, cx);
+                });
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             if modifiers.alt
                 && modifiers.number_of_modifiers() == 1
                 && let Some(direction) = match stroke.key.as_str() {

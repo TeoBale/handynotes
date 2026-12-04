@@ -6,6 +6,7 @@ A small macOS scratchpad built with Rust, GPUI and GPUI Kit. While HandyNotes is
 - Press **Command–F** to search all notes by their contents. Use the arrow keys and Return, or click a result. Escape returns to the editor. Click Delete twice to confirm removal.
 - Press **Command–D** to delete the open note and **Command–Z** to restore it. Each note keeps its own editing history while the app is running, including when you switch notes.
 - Press **Option–↑** or **Option–↓** in a note to move the current line or selected lines up or down.
+- Press **Command–L** to select the current line. Press it again to extend the selection by one line. With no selection, **Command–C** copies the current line and **Command–X** cuts it. **Command–V** inserts a line copied or cut this way above the caret’s line when there’s no selection.
 - Press **Command–N** for a new note once the current page contains text, or **Command–Q** to quit. Drag the top edge to move the window, or drag a corner to resize it.
 
 Notes live in `~/Library/Application Support/HandyNotes/notes.json`. Blank drafts are saved only after typing. A shortcut conflict appears at the bottom of the window if another application owns Option–N.

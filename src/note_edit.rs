@@ -1,7 +1,9 @@
 use std::ops::Range;
 
 use gpui_kit::component::input::{EditorState, Rope, RopeExt};
-use gpui_kit::{Context, EntityInputHandler, Window};
+use gpui_kit::{ClipboardItem, Context, EntityInputHandler, Window};
+
+const LINE_CLIPBOARD_METADATA: &str = "local.handynotes.desktop/whole-line";
 
 pub(crate) fn line_ending(text: &Rope, row: usize) -> &'static str {
     let Some(newline) = text.line_start_offset(row + 1).checked_sub(1) else {
@@ -39,6 +41,51 @@ pub(crate) struct TextEdit {
     pub(crate) range: Range<usize>,
     pub(crate) replacement: String,
     pub(crate) selection_after: Range<usize>,
+}
+
+pub(crate) fn expand_line_selection(text: &Rope, selection: Range<usize>) -> Range<usize> {
+    let first = text.offset_to_point(selection.start).row;
+    let last = text.offset_to_point(selection.end).row;
+    text.line_start_offset(first)..text.line_start_offset(last + 1)
+}
+
+pub(crate) fn copy_line(text: &Rope, caret: usize) -> ClipboardItem {
+    let row = text.offset_to_point(caret).row;
+    let mut line = text
+        .slice(text.line_start_offset(row)..text.line_start_offset(row + 1))
+        .to_string();
+    if row + 1 == text.lines_len() {
+        line.push_str(line_ending(text, row));
+    }
+    ClipboardItem::new_string_with_metadata(line, LINE_CLIPBOARD_METADATA.into())
+}
+
+pub(crate) fn cut_line(text: &Rope, caret: usize) -> TextEdit {
+    let row = text.offset_to_point(caret).row;
+    let mut start = text.line_start_offset(row);
+    if row > 0 && row + 1 == text.lines_len() {
+        // The last line has no following newline, so remove the one before it.
+        start -= line_ending(text, row - 1).len();
+    }
+    TextEdit {
+        range: start..text.line_start_offset(row + 1),
+        replacement: String::new(),
+        selection_after: start..start,
+    }
+}
+
+pub(crate) fn paste_line(text: &Rope, caret: usize, item: ClipboardItem) -> Option<TextEdit> {
+    if item.metadata().map(String::as_str) != Some(LINE_CLIPBOARD_METADATA) {
+        return None;
+    }
+    let replacement = item.text()?;
+    let start = text.line_start_offset(text.offset_to_point(caret).row);
+    let caret = caret + replacement.len();
+    Some(TextEdit {
+        range: start..start,
+        replacement,
+        selection_after: caret..caret,
+    })
 }
 
 pub(crate) enum LineDirection {
@@ -196,6 +243,45 @@ impl TextEdit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expands_partial_and_whole_line_selections_through_eof() {
+        let text = Rope::from("a\r\né🙂\nlast");
+        let first = expand_line_selection(&text, 3..3);
+        assert_eq!(text.slice(first.clone()).to_string(), "é🙂\n");
+        let second = expand_line_selection(&text, first);
+        assert_eq!(second, 3..text.len());
+        assert_eq!(expand_line_selection(&text, second.clone()), second);
+        assert_eq!(expand_line_selection(&text, 0..5), 0..10);
+    }
+
+    #[test]
+    fn cuts_a_whole_line_and_handles_final_and_empty_lines() {
+        for (original, caret, copied, remaining) in [
+            ("top\r\n café\r\nlast", 7, " café\r\n", "top\r\nlast"),
+            ("top\r\nlast", 8, "last\r\n", "top"),
+            ("top\r\n", 5, "\r\n", "top"),
+            ("only", 2, "only\n", ""),
+        ] {
+            let mut text = Rope::from(original);
+            assert_eq!(copy_line(&text, caret).text().as_deref(), Some(copied));
+            let edit = cut_line(&text, caret);
+            assert_eq!(edit.selection_after, edit.range.start..edit.range.start);
+            text.replace(edit.range, &edit.replacement);
+            assert_eq!(text.to_string(), remaining);
+        }
+    }
+
+    #[test]
+    fn pastes_a_copied_line_above_the_caret_without_changing_its_column() {
+        let mut text = Rope::from("café\nhello");
+        let item = copy_line(&text, 2);
+        let edit = paste_line(&text, 9, item).unwrap();
+        text.replace(edit.range, &edit.replacement);
+        assert_eq!(text.to_string(), "café\ncafé\nhello");
+        assert_eq!(edit.selection_after, 15..15);
+        assert!(paste_line(&text, 0, ClipboardItem::new_string("hello\n".into())).is_none());
+    }
 
     fn move_lines(
         text: &str,
