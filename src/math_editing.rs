@@ -2,7 +2,7 @@ use std::{collections::VecDeque, ops::Range};
 
 use gpui_kit::component::input::{InputEdit, Rope, RopeExt};
 
-use crate::note_edit::TextEdit;
+use crate::note_edit::{LineMove, TextEdit};
 use crate::note_math::{ResultSpan, has_math, math_results};
 
 const MAX_HISTORY: usize = 1000;
@@ -19,12 +19,17 @@ struct Correction {
     selection_after: Range<usize>,
 }
 
+enum PendingEdit {
+    Submission(usize),
+    LineMove(Vec<usize>),
+}
+
 pub(crate) struct MathEditing {
     text: Rope,
     spans: Vec<ResultSpan>,
     corrections: VecDeque<Correction>,
     history_markers: VecDeque<(Rope, Vec<usize>)>,
-    pending_submission: Option<(Rope, usize)>,
+    pending_edit: Option<(Rope, PendingEdit)>,
     replaying: bool,
 }
 
@@ -39,7 +44,7 @@ impl MathEditing {
             spans,
             corrections: VecDeque::new(),
             history_markers: VecDeque::new(),
-            pending_submission: None,
+            pending_edit: None,
             replaying: false,
         }
     }
@@ -65,10 +70,23 @@ impl MathEditing {
 
     pub(crate) fn register_submission(&mut self, edit: &TextEdit) {
         if let Some(separator) = edit.replacement.find('=') {
-            let mut expected = self.text.clone();
-            expected.replace(edit.range.clone(), &edit.replacement);
-            self.pending_submission = Some((expected, edit.range.start + separator));
+            self.expect_edit(edit, PendingEdit::Submission(edit.range.start + separator));
         }
+    }
+
+    pub(crate) fn register_line_move(&mut self, movement: &LineMove) {
+        let markers = self
+            .spans
+            .iter()
+            .map(|span| movement.move_marker(span.equals))
+            .collect();
+        self.expect_edit(&movement.edit, PendingEdit::LineMove(markers));
+    }
+
+    fn expect_edit(&mut self, edit: &TextEdit, pending: PendingEdit) {
+        let mut expected = self.text.clone();
+        expected.replace(edit.range.clone(), &edit.replacement);
+        self.pending_edit = (expected != self.text).then_some((expected, pending));
     }
 
     pub(crate) fn is_replaying(&self) -> bool {
@@ -145,48 +163,33 @@ impl MathEditing {
             return None;
         }
 
-        let submission = self
-            .pending_submission
+        let pending = self
+            .pending_edit
             .take()
             .filter(|(expected, _)| expected == raw)
-            .map(|(_, marker)| marker);
+            .map(|(_, pending)| pending);
         let incoming = raw.to_string();
         if self.spans.is_empty() && !has_math(&incoming) {
             self.text = raw.clone();
             return None;
         }
-        let before = self.text.to_string();
-        let mut upper_bound = before.len();
-        let mut changes = Vec::with_capacity(edits.len());
-        // Native batches normally run from the highest offset down. IME
-        // commits can report the whole document, so recover the changed range.
-        for (edit, snapshot) in edits {
-            if edit.old_end_byte > upper_bound
-                || (edit.start_byte == 0 && edit.old_end_byte == before.len())
-            {
-                changes.clear();
-                break;
-            }
-            upper_bound = edit.start_byte;
-            changes.push((
-                edit.start_byte..edit.old_end_byte,
-                snapshot
-                    .slice(edit.start_byte..edit.new_end_byte)
-                    .to_string(),
-            ));
-        }
-        if changes.is_empty() {
-            let (range, replacement) = changed_text(&before, &incoming)?;
-            changes.push((range, replacement.to_owned()));
-        }
-
-        let (mut accepted, mut markers, inserted) =
-            apply_user_changes(&before, changes, &self.spans);
-        if let Some(marker) = submission
-            && accepted == incoming
-        {
-            markers.push(marker);
-        }
+        let (mut accepted, markers, inserted) =
+            if let Some(PendingEdit::LineMove(markers)) = pending {
+                // Moving whole lines carries their result markers and bypasses protection
+                // for edits inside a result.
+                (incoming.clone(), markers, Vec::new())
+            } else {
+                let before = self.text.to_string();
+                let changes = user_changes(&before, &incoming, edits)?;
+                let (accepted, mut markers, inserted) =
+                    apply_user_changes(&before, changes, &self.spans);
+                if let Some(PendingEdit::Submission(marker)) = pending
+                    && accepted == incoming
+                {
+                    markers.push(marker);
+                }
+                (accepted, markers, inserted)
+            };
         let mut selection_after = selection.clone();
         if let Some((range, replacement)) = changed_text(&incoming, &accepted) {
             move_selection(&mut selection_after, &range, replacement.len());
@@ -255,6 +258,33 @@ impl MathEditing {
             selection_after,
         })
     }
+}
+
+fn user_changes(
+    before: &str,
+    incoming: &str,
+    edits: &[(InputEdit, Rope)],
+) -> Option<Vec<(Range<usize>, String)>> {
+    let mut upper_bound = before.len();
+    let mut changes = Vec::with_capacity(edits.len());
+    // Native batches normally run from the highest offset down. IME
+    // commits can report the whole document, so recover the changed range.
+    for (edit, snapshot) in edits {
+        if edit.old_end_byte > upper_bound
+            || (edit.start_byte == 0 && edit.old_end_byte == before.len())
+        {
+            let (range, replacement) = changed_text(before, incoming)?;
+            return Some(vec![(range, replacement.to_owned())]);
+        }
+        upper_bound = edit.start_byte;
+        changes.push((
+            edit.start_byte..edit.old_end_byte,
+            snapshot
+                .slice(edit.start_byte..edit.new_end_byte)
+                .to_string(),
+        ));
+    }
+    Some(changes)
 }
 
 fn apply_user_changes(
@@ -406,6 +436,7 @@ fn move_selection(selection: &mut Range<usize>, range: &Range<usize>, inserted: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::note_edit::LineDirection;
 
     fn input(
         math: &mut MathEditing,
@@ -457,6 +488,22 @@ mod tests {
             "test: 99\nmath:\ntest: 12\ntest * 2 = 24\n;\ntest: 100"
         );
         assert_eq!(math.result_ranges().count(), 1);
+    }
+
+    #[test]
+    fn line_moves_keep_calculation_markers_and_recompute_results() {
+        let mut math = MathEditing::new(Rope::from("math:\nx: 4\nx * 2 = 8"));
+        let movement = LineMove::new(&math.text, 6..6, LineDirection::Down).unwrap();
+        math.register_line_move(&movement);
+        let (text, _) = input(&mut math, movement.edit.range, &movement.edit.replacement);
+        assert_eq!(text.to_string(), "math:\nx * 2 = n/a\nx: 4");
+        assert_eq!(math.result_ranges().count(), 1);
+
+        let caret = text.line_start_offset(2);
+        let movement = LineMove::new(&text, caret..caret, LineDirection::Up).unwrap();
+        math.register_line_move(&movement);
+        let (text, _) = input(&mut math, movement.edit.range, &movement.edit.replacement);
+        assert_eq!(text.to_string(), "math:\nx: 4\nx * 2 = 8");
     }
 
     #[test]

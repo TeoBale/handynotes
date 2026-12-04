@@ -18,7 +18,7 @@ use gpui_kit::{
 use crate::list_edit::{FencedCode, ListAction, ListKind, list_edit, list_line, scan_line};
 use crate::markup::{self, Format, WebLink};
 use crate::math_editing::MathEditing;
-use crate::note_edit::{TextEdit, comment_offset};
+use crate::note_edit::{LineDirection, LineMove, TextEdit, comment_offset};
 use crate::note_math::{MathSyntax, MathTrigger, math_edit, math_syntax};
 use crate::note_scroll::{NOTE_MARGIN, NoteScroll};
 
@@ -297,6 +297,28 @@ pub fn paper(note: &NoteEditor, direction: Option<isize>, cx: &App) -> impl Into
         })
         .capture_key_down(move |event, window, cx| {
             let stroke = &event.keystroke;
+            let modifiers = stroke.modifiers;
+            if modifiers.alt
+                && modifiers.number_of_modifiers() == 1
+                && let Some(direction) = match stroke.key.as_str() {
+                    "up" => Some(LineDirection::Up),
+                    "down" => Some(LineDirection::Down),
+                    _ => None,
+                }
+            {
+                key_state.update(cx, |state, cx| {
+                    if state.is_editable()
+                        && let Some(movement) =
+                            LineMove::new(state.text(), state.selected_range(), direction)
+                    {
+                        math.borrow_mut().register_line_move(&movement);
+                        movement.edit.apply(state, window, cx);
+                    }
+                });
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
             if !stroke.modifiers.platform
                 && !stroke.modifiers.control
                 && stroke.key_char.as_deref().is_some_and(|key| {
